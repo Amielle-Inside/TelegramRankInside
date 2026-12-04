@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 import os
+import threading
 from pathlib import Path
 from contextlib import contextmanager
 from typing import Optional, Any, Dict, List
@@ -17,55 +18,64 @@ PRAGMAS = [
 
 
 class Storage:
-    """Camada de persistencia SQLite. Unica gravadora serializada."""
+    """Camada de persistencia SQLite. Uma conexao por thread via thread-local."""
 
     def __init__(self, db_path: str | Path):
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._conn: Optional[sqlite3.Connection] = None
+        self._local = threading.local()
+
+    def _get_conn(self) -> sqlite3.Connection:
+        conn = getattr(self._local, "conn", None)
+        if conn is None:
+            conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+            conn.row_factory = sqlite3.Row
+            for pragma in PRAGMAS:
+                conn.execute(pragma)
+            conn.commit()
+            self._local.conn = conn
+        return conn
 
     def connect(self) -> None:
-        self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
-        self._conn.row_factory = sqlite3.Row
-        for pragma in PRAGMAS:
-            self._conn.execute(pragma)
-        self._conn.commit()
+        # garante que a thread principal tem conexao
+        self._get_conn()
         self._ensure_core_tables()
 
     @contextmanager
     def transaction(self):
         """Transacao serializada. Commit automatico se sem excecao."""
-        assert self._conn is not None, "Storage nao conectado"
+        conn = self._get_conn()
         try:
-            yield self._conn
-            self._conn.commit()
+            yield conn
+            conn.commit()
         except Exception:
-            self._conn.rollback()
+            conn.rollback()
             raise
 
     def execute(self, sql: str, params: tuple = ()) -> sqlite3.Cursor:
-        assert self._conn is not None
-        return self._conn.execute(sql, params)
+        conn = self._get_conn()
+        return conn.execute(sql, params)
 
     def executemany(self, sql: str, params: list[tuple]) -> sqlite3.Cursor:
-        assert self._conn is not None
-        return self._conn.executemany(sql, params)
+        conn = self._get_conn()
+        return conn.executemany(sql, params)
 
     def fetchone(self, sql: str, params: tuple = ()) -> Optional[sqlite3.Row]:
-        assert self._conn is not None
-        return self._conn.execute(sql, params).fetchone()
+        conn = self._get_conn()
+        return conn.execute(sql, params).fetchone()
 
     def fetchall(self, sql: str, params: tuple = ()) -> List[sqlite3.Row]:
-        assert self._conn is not None
-        return self._conn.execute(sql, params).fetchall()
+        conn = self._get_conn()
+        return conn.execute(sql, params).fetchall()
 
     def close(self) -> None:
-        if self._conn is not None:
+        conn = getattr(self._local, "conn", None)
+        if conn is not None:
             try:
-                self._conn.close()
+                conn.close()
             except Exception:
                 pass
-            self._conn = None
+            self._local.conn = None
 
     # ------------------------------------------------------------------ #
     # Tabelas centrais (compartilhadas por todos os modulos)
@@ -132,9 +142,15 @@ class Storage:
                     username TEXT NOT NULL,
                     created_at REAL NOT NULL,
                     expires_at REAL NOT NULL,
+                    csrf_token TEXT,
                     FOREIGN KEY (username) REFERENCES web_users(username)
                 );
             """)
+            # migracao para bancos existentes: adicionar csrf_token se nao existir
+            try:
+                c.execute("ALTER TABLE web_sessions ADD COLUMN csrf_token TEXT")
+            except Exception:
+                pass
             c.execute("""
                 CREATE TABLE IF NOT EXISTS web_config (
                     key TEXT PRIMARY KEY,

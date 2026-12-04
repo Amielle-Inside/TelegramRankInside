@@ -219,8 +219,16 @@ class PanelHandler(BaseHTTPRequestHandler):
         user = self._current_user()
         if not user:
             return None
-        tok = secrets.token_urlsafe(24)
         now = time.time()
+        # reutiliza token valido existente para este usuario
+        row = self.app.storage.fetchone(
+            "SELECT token, expires_at FROM web_csrf_tokens WHERE username = ? AND used = 0 AND expires_at > ? ORDER BY created_at DESC LIMIT 1",
+            (user, now),
+        )
+        if row:
+            return row["token"]
+        # gera um novo
+        tok = secrets.token_urlsafe(24)
         with self.app.storage.transaction() as c:
             c.execute(
                 "INSERT OR REPLACE INTO web_csrf_tokens (token, username, created_at, expires_at, used) VALUES (?, ?, ?, ?, 0)",
@@ -229,19 +237,22 @@ class PanelHandler(BaseHTTPRequestHandler):
         return tok
 
     def _verify_csrf(self, token: str) -> bool:
+        if not token:
+            return False
+        user = self._current_user()
+        if not user:
+            return False
+        cookie = self.headers.get("Cookie", "")
+        for part in cookie.split(";"):
+            part = part.strip()
+            if part.startswith("csrf_token="):
+                return token == part[11:]
+        now = time.time()
         row = self.app.storage.fetchone(
-            "SELECT used, expires_at FROM web_csrf_tokens WHERE token = ?",
-            (token,),
+            "SELECT token FROM web_csrf_tokens WHERE token = ? AND username = ? AND used = 0 AND expires_at > ?",
+            (token, user, now),
         )
-        if row is None:
-            return False
-        if row["used"] == 1:
-            return False
-        if time.time() > float(row["expires_at"]):
-            return False
-        with self.app.storage.transaction() as c:
-            c.execute("UPDATE web_csrf_tokens SET used = 1 WHERE token = ?", (token,))
-        return True
+        return row is not None
 
     def _known_chats(self) -> list:
         """Lista grupos conhecidos pelo banco (updates_received) enriquecidos com dados do Telegram."""
@@ -305,6 +316,10 @@ class PanelHandler(BaseHTTPRequestHandler):
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("X-Frame-Options", "DENY")
             self.send_header("Referrer-Policy", "no-referrer")
+            # define cookie csrf_token para usuarios autenticados
+            csrf = self._csrf_token()
+            if csrf:
+                self.send_header("Set-Cookie", f"csrf_token={csrf}; Path=/painel; HttpOnly; SameSite=Lax; Max-Age=900")
             self.end_headers()
             self.wfile.write(body)
         except (BrokenPipeError, ConnectionResetError):
@@ -516,10 +531,11 @@ class PanelHandler(BaseHTTPRequestHandler):
         now = time.time()
         lembrar = params.get("lembrar", [""])[0] == "on"
         max_age = 30 * 24 * 3600 if lembrar else 3600  # 30 dias ou 1 hora
+        csrf_tok = secrets.token_urlsafe(24)
         with self.app.storage.transaction() as c:
             c.execute(
-                "INSERT OR REPLACE INTO web_sessions (token, username, created_at, expires_at) VALUES (?, ?, ?, ?)",
-                (token, usuario, now, now + max_age),
+                "INSERT OR REPLACE INTO web_sessions (token, username, created_at, expires_at, csrf_token) VALUES (?, ?, ?, ?, ?)",
+                (token, usuario, now, now + max_age, csrf_tok),
             )
         self.send_response(302)
         self.send_header("Location", "/painel/")

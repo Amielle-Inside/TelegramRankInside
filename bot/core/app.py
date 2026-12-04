@@ -91,33 +91,25 @@ class RankingApp:
         today = now_dt.strftime("%Y-%m-%d")
         today_weekday = now_dt.weekday()  # 0=segunda, 6=domingo
 
-        # Verifica se passou o domingo 23:59 SP da semana anterior
-        # Se hoje é segunda-feira (0) e já passou um pouco, ou domingo após 23:59
-        current_week = week_start_for(int(now))
-        last_week_dt = now_dt - timedelta(days=7)
-        last_week = last_week_dt.strftime("%Y-%m-%d")
-
-        # Fecha rodada da semana anterior se ainda estiver aberta
-        row = self.storage.fetchone(
-            "SELECT week_start, state FROM ranking_rounds WHERE week_start = ?",
-            (last_week,),
+        # Fecha TODAS as rodadas abertas pendentes cujo domingo 23:59 ja passou
+        open_rounds = self.storage.fetchall(
+            "SELECT week_start FROM ranking_rounds WHERE state = 'open' ORDER BY week_start"
         )
-        if row and row["state"] == "open":
-            # só fecha se já passou do domingo 23:59 daquela semana
-            sunday_of_last_week = last_week_dt + timedelta(days=(6 - last_week_dt.weekday()))
+        for row in open_rounds:
+            week_start = row["week_start"]
+            sunday = datetime.strptime(week_start, "%Y-%m-%d") + timedelta(days=6)
             sunday_end_ts = datetime(
-                sunday_of_last_week.year, sunday_of_last_week.month, sunday_of_last_week.day,
-                23, 59, 0, tzinfo=tz,
+                sunday.year, sunday.month, sunday.day, 23, 59, 0, tzinfo=tz,
             ).timestamp()
             if now >= sunday_end_ts:
-                podium = close_week_round(self.storage, last_week)
+                podium = close_week_round(self.storage, week_start)
                 if podium:
                     nomes = []
                     for p in podium:
                         nomes.append(f"usuario `{p['user_id']}` ({p['total']:.1f}pts)")
                     self.telegram.send_message(
                         -1002267119439,  # NewsInside Chat
-                        f"*Rodada encerrada: {last_week}*\nPodio:\n" + "\n".join(
+                        f"*Rodada encerrada: {week_start}*\nPodio:\n" + "\n".join(
                             f"{i+1}. {n}" for i, n in enumerate(nomes)
                         ),
                     )
@@ -132,7 +124,7 @@ class RankingApp:
                 ORDER BY week_start DESC
                 LIMIT 4
             """)
-            # Se já temos 4 semanas fechadas e o ciclo ainda está ativo, fecha e inicia novo
+            # Se ja temos 4 semanas fechadas e o ciclo ainda esta ativo, fecha e inicia novo
             if len(weeks_in_cycle) >= 4:
                 old_cycle_id = cycle["cycle_id"]
                 ano_mes = today[:7].replace("-", "")
@@ -146,7 +138,6 @@ class RankingApp:
 
     def _dispatch_command(self, cmd: Command, user_id: Optional[int],
                           chat_id: Optional[int], args: Optional[str], msg: dict) -> None:
-
         # Cooldown para publico (no grupo). Admins/owner isentos.
         if cmd.public and chat_id and not self.permissions.is_admin(user_id or 0):
             scope = f"chat:{chat_id}"
@@ -178,6 +169,10 @@ class RankingApp:
             try:
                 updates = self.telegram.get_updates()
                 self._check_schedule()
+                if not updates:
+                    # sem updates: cede vez para outras threads (servidor web)
+                    time.sleep(0.2)
+                    continue
                 for upd in updates:
                     uid = upd["update_id"]
                     # pula se ja foi processado (dedup apos reinicio/dupla entregada)
@@ -189,6 +184,8 @@ class RankingApp:
                         continue
                     self.process_update(upd)
                     self.telegram.mark_processed(uid)
+                # cede vez para servidor web apos processar lote
+                time.sleep(0.1)
             except KeyboardInterrupt:
                 break
             except Exception as e:

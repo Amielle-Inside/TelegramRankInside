@@ -53,32 +53,51 @@ class TelegramClient:
         )
         self.offset = int(row["value"]) if row else None
 
-    def save_offset(self, update_id: int) -> None:
-        with self.storage.transaction() as c:
-            c.execute(
+    def save_offset(self, update_id: int, conn: Any = None) -> None:
+        if conn is not None:
+            conn.execute(
                 "INSERT OR REPLACE INTO core_state (key, value) VALUES (?, ?)",
                 ("last_offset", str(update_id)),
             )
+        else:
+            with self.storage.transaction() as c:
+                c.execute(
+                    "INSERT OR REPLACE INTO core_state (key, value) VALUES (?, ?)",
+                    ("last_offset", str(update_id)),
+                )
         self.offset = update_id
 
-    def persist_update(self, update_id: int, utype: str, payload: dict) -> None:
+    def persist_update(self, update_id: int, utype: str, payload: dict, conn: Any = None) -> None:
         """Grava o update ANTES de qualquer processamento."""
-        with self.storage.transaction() as c:
-            c.execute(
+        if conn is not None:
+            conn.execute(
                 "INSERT OR IGNORE INTO updates_received (update_id, type, received_at, processed, payload) "
                 "VALUES (?, ?, ?, 0, ?)",
                 (update_id, utype, now_utc(), json.dumps(payload, ensure_ascii=False)),
             )
+        else:
+            with self.storage.transaction() as c:
+                c.execute(
+                    "INSERT OR IGNORE INTO updates_received (update_id, type, received_at, processed, payload) "
+                    "VALUES (?, ?, ?, 0, ?)",
+                    (update_id, utype, now_utc(), json.dumps(payload, ensure_ascii=False)),
+                )
 
-    def mark_processed(self, update_id: int) -> None:
-        with self.storage.transaction() as c:
-            c.execute(
+    def mark_processed(self, update_id: int, conn: Any = None) -> None:
+        if conn is not None:
+            conn.execute(
                 "UPDATE updates_received SET processed = 1 WHERE update_id = ?",
                 (update_id,),
             )
+        else:
+            with self.storage.transaction() as c:
+                c.execute(
+                    "UPDATE updates_received SET processed = 1 WHERE update_id = ?",
+                    (update_id,),
+                )
 
     def get_updates(self) -> list[dict]:
-        """Busca updates do Telegram, persiste cada um e retorna lista."""
+        """Busca updates do Telegram, persiste em lote e retorna lista."""
         params: dict[str, Any] = {"timeout": 5, "allowed_updates": ["message", "edited_message", "chat_member"]}
         if self.offset is not None:
             params["offset"] = self.offset + 1
@@ -93,17 +112,21 @@ class TelegramClient:
             return []
 
         result = data.get("result", [])
-        for upd in result:
-            uid = upd["update_id"]
-            # detecta tipo
-            utype = "message"
-            if "edited_message" in upd:
-                utype = "edited_message"
-            elif "chat_member" in upd:
-                utype = "chat_member"
-            self.persist_update(uid, utype, upd)
-            # avanca offset apenas depois de persistir
-            self.save_offset(uid)
+        if not result:
+            return result
+
+        # persiste todos os updates em uma unica transacao
+        with self.storage.transaction() as c:
+            for upd in result:
+                uid = upd["update_id"]
+                utype = "message"
+                if "edited_message" in upd:
+                    utype = "edited_message"
+                elif "chat_member" in upd:
+                    utype = "chat_member"
+                self.persist_update(uid, utype, upd, c)
+                # avanca offset apenas depois de persistir
+                self.save_offset(uid, c)
 
         return result
 

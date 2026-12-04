@@ -138,27 +138,28 @@ def ensure_week_round(storage: Storage, week_start: str) -> None:
 
 def close_week_round(storage: Storage, week_start: str) -> list[dict]:
     """Fecha a rodada da semana, gera pódio (top 3) e retorna o pódio."""
-    # fecha rodada
-    storage.execute(
-        "UPDATE ranking_rounds SET state = 'closed', closed_at = ? WHERE week_start = ?",
-        (time.time(), week_start),
-    )
-    # top 3 por pontos naquela semana
-    top = storage.fetchall("""
-        SELECT user_id, SUM(points) as total
-        FROM ranking_points
-        WHERE week_start = ? AND points > 0
-        GROUP BY user_id
-        ORDER BY total DESC, user_id ASC
-        LIMIT 3
-    """, (week_start,))
-    # insere pódios
-    for pos, r in enumerate(top, start=1):
-        storage.execute(
-            "INSERT INTO ranking_podiums (cycle_id, week_start, position, user_id, points) VALUES (?, ?, ?, ?, ?)",
-            (f"cycle-{week_start[:4]}-{week_start[5:7]}", week_start, pos, r["user_id"], r["total"]),
+    with storage.transaction() as c:
+        # fecha rodada
+        c.execute(
+            "UPDATE ranking_rounds SET state = 'closed', closed_at = ? WHERE week_start = ?",
+            (time.time(), week_start),
         )
-    return top
+        # top 3 por pontos naquela semana
+        top = c.execute("""
+            SELECT user_id, SUM(points) as total
+            FROM ranking_points
+            WHERE week_start = ? AND points > 0
+            GROUP BY user_id
+            ORDER BY total DESC, user_id ASC
+            LIMIT 3
+        """, (week_start,)).fetchall()
+        # insere pódios
+        for pos, r in enumerate(top, start=1):
+            c.execute(
+                "INSERT INTO ranking_podiums (cycle_id, week_start, position, user_id, points) VALUES (?, ?, ?, ?, ?)",
+                (f"cycle-{week_start[:4]}-{week_start[5:7]}", week_start, pos, r["user_id"], r["total"]),
+            )
+    return [dict(r) for r in top]
 
 
 def current_cycle(storage: Storage) -> dict | None:
@@ -188,28 +189,29 @@ def ensure_cycle(storage: Storage, cycle_id: str) -> None:
 
 def close_cycle_and_start_new(storage: Storage, old_cycle_id: str, new_cycle_id: str) -> None:
     """Fecha o ciclo antigo e inicia um novo com rodízio de pódio."""
-    # fecha ciclo antigo
-    storage.execute(
-        "UPDATE ranking_cycles SET state = 'closed' WHERE cycle_id = ?",
-        (old_cycle_id,),
-    )
-    # calcula quem já teve pódio no ciclo antigo (para rodízio no novo)
-    podium_users = storage.fetchall("""
-        SELECT DISTINCT user_id FROM ranking_podiums WHERE cycle_id = ?
-    """, (old_cycle_id,))
-    podium_ids = {r["user_id"] for r in podium_users}
-    # todos os usuários que pontuaram no ciclo antigo (aprox: nas últimas 4 semanas)
-    all_users = storage.fetchall("""
-        SELECT DISTINCT user_id FROM ranking_points
-        WHERE cycle_id = ?
-    """, (old_cycle_id,))
-    all_ids = [r["user_id"] for r in all_users]
-    # rodízio: quem ainda não teve pódio entra primeiro; quem já teve, depois
-    without_podium = [u for u in all_ids if u not in podium_ids]
-    with_podium = [u for u in all_ids if u in podium_ids]
-    new_participants = without_podium + with_podium
     import json
-    storage.execute(
-        "INSERT INTO ranking_cycles (cycle_id, started_at, state, participants) VALUES (?, ?, 'active', ?)",
-        (new_cycle_id, time.time(), json.dumps(new_participants)),
-    )
+    with storage.transaction() as c:
+        # fecha ciclo antigo
+        c.execute(
+            "UPDATE ranking_cycles SET state = 'closed' WHERE cycle_id = ?",
+            (old_cycle_id,),
+        )
+        # calcula quem já teve pódio no ciclo antigo (para rodízio no novo)
+        podium_users = c.execute("""
+            SELECT DISTINCT user_id FROM ranking_podiums WHERE cycle_id = ?
+        """, (old_cycle_id,)).fetchall()
+        podium_ids = {r["user_id"] for r in podium_users}
+        # todos os usuários que pontuaram no ciclo antigo (aprox: nas últimas 4 semanas)
+        all_users = c.execute("""
+            SELECT DISTINCT user_id FROM ranking_points
+            WHERE cycle_id = ?
+        """, (old_cycle_id,)).fetchall()
+        all_ids = [r["user_id"] for r in all_users]
+        # rodízio: quem ainda não teve pódio entra primeiro; quem já teve, depois
+        without_podium = [u for u in all_ids if u not in podium_ids]
+        with_podium = [u for u in all_ids if u in podium_ids]
+        new_participants = without_podium + with_podium
+        c.execute(
+            "INSERT INTO ranking_cycles (cycle_id, started_at, state, participants) VALUES (?, ?, 'active', ?)",
+            (new_cycle_id, time.time(), json.dumps(new_participants)),
+        )
