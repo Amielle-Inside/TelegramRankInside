@@ -7,6 +7,7 @@ import json
 import os
 import secrets
 import time
+import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 from pathlib import Path
@@ -436,52 +437,60 @@ class PanelHandler(BaseHTTPRequestHandler):
             self._send_html(404, _page("Não encontrado", "<p>Página não encontrada.</p>", chats=chats))
 
     def do_POST(self) -> None:
-        parsed = urlparse(self.path)
-        path = parsed.path.rstrip("/")
-        qs = parse_qs(parsed.query)
+        try:
+            parsed = urlparse(self.path)
+            path = parsed.path.rstrip("/")
+            qs = parse_qs(parsed.query)
 
-        if path == "/painel/login":
-            self._handle_login()
-            return
+            if path == "/painel/login":
+                self._handle_login()
+                return
 
-        if not self._require_auth():
-            self._send_json(401, {"error": "não autenticado"})
-            return
+            if not self._require_auth():
+                self._send_json(401, {"error": "não autenticado"})
+                return
 
-        # ler o body uma vez para reutilizar
-        length = int(self.headers.get("Content-Length", 0))
-        body_raw = self.rfile.read(length).decode("utf-8")
-        body_params = parse_qs(body_raw)
+            length = int(self.headers.get("Content-Length", 0))
+            body_raw = self.rfile.read(length).decode("utf-8")
+            body_params = parse_qs(body_raw)
 
-        # CSRF pode vir na query string ou no body
-        csrf = qs.get("csrf", [""])[0] or body_params.get("csrf", [""])[0] or ""
-        if not self._verify_csrf(csrf):
-            self._send_html(403, _page("CSRF inválido", _alert("error", "Token CSRF inválido ou expirado.")))
-            return
+            csrf = qs.get("csrf", [""])[0] or body_params.get("csrf", [""])[0] or ""
+            if not self._verify_csrf(csrf):
+                self._send_html(403, _page("CSRF inválido", _alert("error", "Token CSRF inválido ou expirado.")))
+                return
 
-        user = self._current_user()
-        is_owner = self.app.permissions.is_owner(
-            int(user) if user and user.isdigit() else -1
-        ) if user and user.isdigit() else False
+            user = self._current_user()
+            is_owner = self.app.permissions.is_owner(
+                int(user) if user and user.isdigit() else -1
+            ) if user and user.isdigit() else False
 
-        if path == "/painel/config/salvar":
-            self._config_salvar(body_params, is_owner)
-            _cache_clear()
-        elif path == "/painel/config/resetar":
-            self._config_resetar(body_params, is_owner)
-            _cache_clear()
-        elif path == "/painel/exportar/gerar":
-            self._exportar_gerar(body_params)
-        elif path == "/painel/exportar/importar":
-            self._exportar_importar()
-        elif path == "/painel/auditoria/limpar":
-            self._auditoria_limpar()
-        elif path == "/painel/snapshots/gerar":
-            self._snapshots_gerar(body_params)
-        elif path == "/painel/sessao/encerrar":
-            self._sessao_encerrar(qs)
-        else:
-            self._send_json(404, {"error": "não encontrado"})
+            if path == "/painel/config/salvar":
+                self._config_salvar(body_params, is_owner)
+                _cache_clear()
+            elif path == "/painel/config/resetar":
+                self._config_resetar(body_params, is_owner)
+                _cache_clear()
+            elif path == "/painel/exportar/gerar":
+                self._exportar_gerar(body_params)
+            elif path == "/painel/exportar/importar":
+                self._exportar_importar()
+            elif path == "/painel/auditoria/limpar":
+                self._auditoria_limpar()
+            elif path == "/painel/snapshots/gerar":
+                self._snapshots_gerar(body_params)
+            elif path == "/painel/sessao/encerrar":
+                self._sessao_encerrar(qs)
+            else:
+                self._send_json(404, {"error": "não encontrado"})
+        except Exception as e:
+            traceback.print_exc()
+            print(f"[web] erro POST {self.path}: {e}", flush=True)
+            try:
+                self._send_html(500, _page("Erro", f"<p>Erro interno: {e}</p>"))
+            except Exception:
+                pass
+
+
 
     # ---------------- login ---------------- #
     def _login_html(self) -> str:
