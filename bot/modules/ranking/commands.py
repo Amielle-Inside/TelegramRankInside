@@ -132,7 +132,17 @@ def cmd_rciclo(app: RankingApp, user_id: Optional[int], chat_id: Optional[int],
     if info["podiums"]:
         lines.append("*Pódios já conquistados neste ciclo:*")
         for uid, qtd in sorted(info["podiums"].items(), key=lambda x: -x[1]):
-            lines.append(f"- usuario `{uid}`: {qtd} pódio(s)")
+            nome = app.storage.fetchone(
+                "SELECT username, first_name FROM ranking_messages WHERE user_id = ? ORDER BY received_at DESC LIMIT 1",
+                (int(uid),),
+            )
+            if nome and nome["username"]:
+                nome_exib = f"@{nome['username']}"
+            elif nome and nome["first_name"]:
+                nome_exib = nome["first_name"]
+            else:
+                nome_exib = f"usuario {uid}"
+            lines.append(f"- {nome_exib}: {qtd} pódio(s)")
     app.telegram.send_message(chat_id, "\n".join(lines))
 
 
@@ -267,10 +277,15 @@ def cmd_check(app: RankingApp, user_id: Optional[int], chat_id: Optional[int],
 
     # recontar pontos por usuario nesta semana
     rows = storage.fetchall("""
-        SELECT user_id, SUM(points) as total, COUNT(*) as qtd
-        FROM ranking_points
-        WHERE chat_id = ? AND week_start = ?
-        GROUP BY user_id
+        SELECT rp.user_id,
+               SUM(rp.points) as total,
+               COUNT(*) as qtd,
+               MAX(rm.username) as username,
+               MAX(rm.first_name) as first_name
+        FROM ranking_points rp
+        LEFT JOIN ranking_messages rm ON rm.chat_id = rp.chat_id AND rm.user_id = rp.user_id
+        WHERE rp.chat_id = ? AND rp.week_start = ?
+        GROUP BY rp.user_id
         ORDER BY total DESC
     """, (chat_id, ws))
 
@@ -304,7 +319,8 @@ def cmd_check(app: RankingApp, user_id: Optional[int], chat_id: Optional[int],
     if rows:
         linhas.append("\n*Top 5 após recontagem:*")
         for i, r in enumerate(rows[:5], 1):
-            linhas.append(f"{i}. usuario `{r['user_id']}`: {round(r['total'], 2)} pts ({r['qtd']} lançamentos)")
+            nome = f"@{r['username']}" if r["username"] else (r["first_name"] or f"usuario {r['user_id']}")
+            linhas.append(f"{i}. {nome}: {round(r['total'], 2)} pts ({r['qtd']} lançamentos)")
     app.telegram.send_message(chat_id, "\n".join(linhas))
 
 

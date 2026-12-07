@@ -71,10 +71,25 @@ class RankingApp:
         if handler and msg:
             handler.handle_message(msg, msg.get("chat", {}).get("id"))
 
+    def _nome_usuario(self, chat_id: int, user_id: int) -> str:
+        """Busca o nick/primeiro-nome do usuario no ranking_messages."""
+        row = self.storage.fetchone("""
+            SELECT username, first_name FROM ranking_messages
+            WHERE chat_id = ? AND user_id = ?
+            ORDER BY received_at DESC LIMIT 1
+        """, (chat_id, user_id))
+        if row:
+            if row["username"]:
+                return f"@{row['username']}"
+            if row["first_name"]:
+                return row["first_name"]
+        return f"usuario {user_id}"
+
     def _check_schedule(self) -> None:
         """Fecha rodada semanal (domingo 23:59 SP) e ciclo mensal (4 semanas)."""
         from bot.modules.ranking.storage import (
             week_start_for, close_week_round, current_cycle, close_cycle_and_start_new,
+            ensure_cycle,
         )
         from datetime import datetime, timezone, timedelta
         try:
@@ -91,6 +106,14 @@ class RankingApp:
         today = now_dt.strftime("%Y-%m-%d")
         today_weekday = now_dt.weekday()  # 0=segunda, 6=domingo
 
+        # Garante que exista um ciclo ativo (cria o primeiro se necessario)
+        cycle = current_cycle(self.storage)
+        if not cycle:
+            ano_mes = today[:7].replace("-", "")
+            ciclo_atual_id = f"cycle-{ano_mes}"
+            ensure_cycle(self.storage, ciclo_atual_id)
+            cycle = current_cycle(self.storage)
+
         # Fecha TODAS as rodadas abertas pendentes cujo domingo 23:59 ja passou
         open_rounds = self.storage.fetchall(
             "SELECT week_start FROM ranking_rounds WHERE state = 'open' ORDER BY week_start"
@@ -106,7 +129,7 @@ class RankingApp:
                 if podium:
                     nomes = []
                     for p in podium:
-                        nomes.append(f"usuario `{p['user_id']}` ({p['total']:.1f}pts)")
+                        nomes.append(f"{self._nome_usuario(-1002267119439, p['user_id'])} ({p['total']:.1f}pts)")
                     self.telegram.send_message(
                         -1002267119439,  # NewsInside Chat
                         f"*Rodada encerrada: {week_start}*\nPodio:\n" + "\n".join(
@@ -114,10 +137,9 @@ class RankingApp:
                         ),
                     )
 
-        # Verifica ciclo mensal (4 semanas)
+        # Verifica ciclo mensal (4 semanas fechadas)
         cycle = current_cycle(self.storage)
-        if cycle:
-            # conta semanas fechadas neste ciclo
+        if cycle and cycle["state"] == "active":
             weeks_in_cycle = self.storage.fetchall("""
                 SELECT week_start FROM ranking_rounds
                 WHERE state = 'closed'
@@ -128,13 +150,14 @@ class RankingApp:
             if len(weeks_in_cycle) >= 4:
                 old_cycle_id = cycle["cycle_id"]
                 ano_mes = today[:7].replace("-", "")
-                new_cycle_id = f"cycle-{ano_mes}"
-                close_cycle_and_start_new(self.storage, old_cycle_id, new_cycle_id)
-                self.telegram.send_message(
-                    -1002267119439,
-                    f"*Novo ciclo iniciado:* `{new_cycle_id}`\n"
-                    "Rodizio de podio aplicado para o proximo mes.",
-                )
+                novo_ciclo_id = f"cycle-{ano_mes}"
+                if novo_ciclo_id != old_cycle_id:
+                    close_cycle_and_start_new(self.storage, old_cycle_id, novo_ciclo_id)
+                    self.telegram.send_message(
+                        -1002267119439,
+                        f"*Novo ciclo iniciado:* `{novo_ciclo_id}`\n"
+                        "Rodizio de podio aplicado para o proximo mes.",
+                    )
 
     def _dispatch_command(self, cmd: Command, user_id: Optional[int],
                           chat_id: Optional[int], args: Optional[str], msg: dict) -> None:
