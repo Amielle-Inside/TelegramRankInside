@@ -154,15 +154,19 @@ class RankingHandler:
 
     def _award_points(self, chat_id: int, user_id: int, message_id: Optional[int],
                       rule: str, points: float) -> None:
-        from bot.modules.ranking.storage import week_start_for
+        from bot.modules.ranking.storage import week_start_for, ensure_cycle
         import time
         ws = week_start_for(int(time.time()), self.tz_name)
+        # deriva cycle_id da semana: cycle-YYYYMM
+        cycle_id = f"cycle-{ws[:4]}{ws[5:7]}"
+        # garante que exista ciclo ativo para este mes
+        ensure_cycle(self.storage, cycle_id)
         with self.storage.transaction() as c:
             c.execute("""
                 INSERT INTO ranking_points
-                (chat_id, user_id, message_id, rule, points, week_start, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-            """, (chat_id, user_id, message_id, rule, points, ws, time.time()))
+                (chat_id, user_id, message_id, rule, points, week_start, cycle_id, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """, (chat_id, user_id, message_id, rule, points, ws, cycle_id, time.time()))
             # garante rodada aberta para esta semana
             c.execute("""
                 INSERT OR IGNORE INTO ranking_rounds (week_start, state, rules_version)
